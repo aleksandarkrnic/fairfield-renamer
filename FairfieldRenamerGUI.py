@@ -18,21 +18,27 @@ def normalize_token(name: str) -> str:
 def match_whitelist_name(raw_name: str, whitelist: list[str]) -> str | None:
     if not raw_name:
         return None
-    norm_raw = normalize_token(raw_name)
-    if not norm_raw:
+
+    # 1. Skini tipicne Blender/CAD numericke sufikse (.001, .002, _001, -002 itd.)
+    cleaned = re.sub(r"[.\-_]\d+$", "", raw_name.strip())
+    norm_cleaned = normalize_token(cleaned)
+    norm_full = normalize_token(raw_name)
+
+    if not norm_cleaned and not norm_full:
         return None
 
-    # 1. Tacno poklapanje (case-insensitive / bez separatora)
+    # 2. Prvo tacno poklapanje (bez .001/.002)
     for target in whitelist:
-        if norm_raw == normalize_token(target):
+        norm_target = normalize_token(target)
+        if norm_target and (norm_cleaned == norm_target or norm_full == norm_target):
             return target
 
-    # 2. Podudaranje kad Blender/CAD doda prefiks ili sufiks
+    # 3. Najduza rec sa spiska koja se nalazi bilo gde u imenu
     best_match = None
     best_len = -1
     for target in whitelist:
         norm_target = normalize_token(target)
-        if norm_target and norm_target in norm_raw:
+        if norm_target and (norm_target in norm_cleaned or norm_target in norm_full):
             if len(norm_target) > best_len:
                 best_len = len(norm_target)
                 best_match = target
@@ -64,7 +70,6 @@ def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str])
         changed = False
         passes += 1
 
-        # Azuriraj children liste u svim cvorovima
         for idx, node in enumerate(nodes):
             children = node.get("children")
             if not isinstance(children, list):
@@ -79,11 +84,9 @@ def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str])
                     changed = True
                 else:
                     new_children.append(c_idx)
-            # Ukloni duplikate uz ocuvanje redoslijeda
             seen = set()
             node["children"] = [x for x in new_children if not (x in seen or seen.add(x))]
 
-        # Azuriraj root cvorove u scenama
         if isinstance(scenes, list):
             for scene in scenes:
                 s_nodes = scene.get("nodes")
@@ -107,6 +110,8 @@ def clean_gltf_dict(
     data: dict, whitelist: list[str], report: list[str], clean_wrappers: bool = False
 ) -> dict:
     sections = ["nodes", "meshes", "materials", "textures", "images", "animations", "skins"]
+    seen_names: list[str] = []
+
     for section in sections:
         items = data.get(section)
         if not isinstance(items, list):
@@ -115,6 +120,8 @@ def clean_gltf_dict(
             if not isinstance(item, dict):
                 continue
             old_name = item.get("name")
+            if old_name:
+                seen_names.append(f"{section}:{old_name}")
             matched = match_whitelist_name(old_name, whitelist)
             if matched and old_name != matched:
                 item["name"] = matched
@@ -130,6 +137,9 @@ def clean_gltf_dict(
             if isinstance(node, dict) and isinstance(node.get("children"), list):
                 seen = set()
                 node["children"] = [x for x in node["children"] if not (x in seen or seen.add(x))]
+
+    if not report and seen_names:
+        report.append("info: pronađena imena u fajlu -> " + ", ".join(sorted(set(seen_names))[:40]))
 
     return data
 
@@ -205,11 +215,9 @@ class FairfieldRenamerApp(tk.Tk):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        pad = {"padx": 10, "pady": 6}
         frame = ttk.Frame(self)
         frame.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Input folder
         ttk.Label(frame, text="Input folder (.glb / .gltf):").grid(row=0, column=0, sticky="w")
         in_row = ttk.Frame(frame)
         in_row.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -217,7 +225,6 @@ class FairfieldRenamerApp(tk.Tk):
         ttk.Entry(in_row, textvariable=self.in_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
         ttk.Button(in_row, text="Browse...", command=self._pick_input).grid(row=0, column=1)
 
-        # Output folder
         ttk.Label(frame, text="Output folder:").grid(row=2, column=0, sticky="w")
         out_row = ttk.Frame(frame)
         out_row.grid(row=3, column=0, sticky="ew", pady=(0, 8))
@@ -225,7 +232,6 @@ class FairfieldRenamerApp(tk.Tk):
         ttk.Entry(out_row, textvariable=self.out_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
         ttk.Button(out_row, text="Browse...", command=self._pick_output).grid(row=0, column=1)
 
-        # Spisak imena
         list_header = ttk.Frame(frame)
         list_header.grid(row=4, column=0, sticky="ew")
         list_header.columnconfigure(0, weight=1)
@@ -235,14 +241,12 @@ class FairfieldRenamerApp(tk.Tk):
         self.list_text = scrolledtext.ScrolledText(frame, height=9, wrap="word")
         self.list_text.grid(row=5, column=0, sticky="nsew", pady=(4, 8))
 
-        # Opcije
         ttk.Checkbutton(
             frame,
             text="Očisti prazne Blender wrapper/Empty čvorove (poravnaj hijerarhiju)",
             variable=self.clean_wrappers_var,
         ).grid(row=6, column=0, sticky="w", pady=(0, 8))
 
-        # Akcije i progress
         action_row = ttk.Frame(frame)
         action_row.grid(row=7, column=0, sticky="ew", pady=(0, 6))
         action_row.columnconfigure(0, weight=1)
@@ -251,7 +255,6 @@ class FairfieldRenamerApp(tk.Tk):
         self.run_btn = ttk.Button(action_row, text="Rename", command=self._start_rename)
         self.run_btn.grid(row=0, column=1)
 
-        # Log
         ttk.Label(frame, text="Log:").grid(row=8, column=0, sticky="w")
         self.log_text = scrolledtext.ScrolledText(frame, height=9, state="disabled", wrap="word")
         self.log_text.grid(row=9, column=0, sticky="nsew", pady=(4, 0))
@@ -349,7 +352,8 @@ class FairfieldRenamerApp(tk.Tk):
                     process_gltf(src, dst, whitelist, file_report, clean_wrappers)
                 elif src.suffix.lower() == ".glb":
                     process_glb(src, dst, whitelist, file_report, clean_wrappers)
-                msg = f"[OK] {rel} ({len(file_report)} izmjena)"
+                renamed_count = sum(1 for r in file_report if " -> " in r)
+                msg = f"[OK] {rel} ({renamed_count} izmjena)"
                 log_lines.append(msg)
                 log_lines.extend(f"    {r}" for r in file_report)
                 self.after(0, lambda m=msg: self._log(m))
