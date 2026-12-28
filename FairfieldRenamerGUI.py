@@ -10,166 +10,82 @@ GLB_MAGIC = 0x46546C67  # "glTF"
 CHUNK_JSON = 0x4E4F534A  # "JSON"
 CHUNK_BIN = 0x004E4942   # "BIN\0"
 
-SUFFIX_RE = re.compile(r"(?:[._-]\d+)+$")
+SECTIONS = [
+    "nodes",
+    "meshes",
+    "materials",
+    "textures",
+    "images",
+    "animations",
+    "skins",
+    "cameras",
+    "buffers",
+]
 
 
-def strip_numeric_suffixes(name: str) -> str:
-    cleaned = name.strip()
-    while True:
-        next_val = SUFFIX_RE.sub("", cleaned).strip(" ._-")
-        if next_val == cleaned or not next_val:
-            break
-        cleaned = next_val
-    return cleaned
+def norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def normalize_token(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+def match_name(raw_name: str, targets: list[str]) -> str | None:
+    if not raw_name or not targets:
+        return None
 
+    # Skini redne brojeve i sufikse tipa .001, .002, _001, -01 sa kraja
+    no_num = re.sub(r"(?:[._-]+\d+)+$", "", raw_name.strip())
+    n_raw = norm(raw_name)
+    n_no_num = norm(no_num)
 
-def resolve_clean_name(raw_name: str, whitelist: list[str]) -> str:
-    if not raw_name or not raw_name.strip():
-        return raw_name
+    # 1. Prvo tacno poklapanje
+    for t in targets:
+        nt = norm(t)
+        if nt and (n_raw == nt or n_no_num == nt):
+            return t
 
-    stripped = strip_numeric_suffixes(raw_name)
-    norm_stripped = normalize_token(stripped)
-    norm_full = normalize_token(raw_name)
-
-    for target in whitelist:
-        nt = normalize_token(target)
-        if nt and (norm_stripped == nt or norm_full == nt):
-            return target
-
-    best_match = None
+    # 2. Ako naziv sadrzi rec sa spiska (uzmi najduzu da ne pregazi specifičnije)
+    best = None
     best_len = -1
-    for target in whitelist:
-        nt = normalize_token(target)
-        if nt and (nt in norm_stripped or nt in norm_full):
+    for t in targets:
+        nt = norm(t)
+        if nt and (nt in n_raw or nt in n_no_num):
             if len(nt) > best_len:
                 best_len = len(nt)
-                best_match = target
-    if best_match is not None:
-        return best_match
-
-    return stripped
+                best = t
+    return best
 
 
-def flatten_empty_nodes(data: dict, report: list[str]) -> None:
-    nodes = data.get("nodes")
-    scenes = data.get("scenes")
-    if not isinstance(nodes, list):
-        return
-
-    def is_removable_wrapper(node: dict) -> bool:
-        if not isinstance(node, dict):
-            return False
-        has_payload = any(k in node for k in ("mesh", "camera", "skin", "extensions"))
-        has_transform = any(k in node for k in ("matrix", "translation", "rotation", "scale"))
-        has_children = isinstance(node.get("children"), list) and len(node["children"]) > 0
-        return (not has_payload) and (not has_transform) and has_children
-
-    changed = True
-    passes = 0
-    while changed and passes < 15:
-        changed = False
-        passes += 1
-
-        for node in nodes:
-            children = node.get("children")
-            if not isinstance(children, list):
-                continue
-            new_children = []
-            for c_idx in children:
-                if 0 <= c_idx < len(nodes) and is_removable_wrapper(nodes[c_idx]):
-                    w_name = nodes[c_idx].get("name", f"node_{c_idx}")
-                    new_children.extend(nodes[c_idx].get("children", []))
-                    nodes[c_idx]["children"] = []
-                    report.append(f"hierarchy: uklonjen wrapper '{w_name}'")
-                    changed = True
-                else:
-                    new_children.append(c_idx)
-            seen = set()
-            node["children"] = [x for x in new_children if not (x in seen or seen.add(x))]
-
-        if isinstance(scenes, list):
-            for scene in scenes:
-                s_nodes = scene.get("nodes")
-                if not isinstance(s_nodes, list):
-                    continue
-                new_roots = []
-                for r_idx in s_nodes:
-                    if 0 <= r_idx < len(nodes) and is_removable_wrapper(nodes[r_idx]):
-                        w_name = nodes[r_idx].get("name", f"node_{r_idx}")
-                        new_roots.extend(nodes[r_idx].get("children", []))
-                        nodes[r_idx]["children"] = []
-                        report.append(f"hierarchy(root): uklonjen wrapper '{w_name}'")
-                        changed = True
-                    else:
-                        new_roots.append(r_idx)
-                seen = set()
-                scene["nodes"] = [x for x in new_roots if not (x in seen or seen.add(x))]
-
-
-def clean_gltf_dict(
-    data: dict, whitelist: list[str], report: list[str], clean_wrappers: bool = False
-) -> dict:
-    sections = [
-        "nodes",
-        "meshes",
-        "materials",
-        "textures",
-        "images",
-        "animations",
-        "skins",
-        "cameras",
-        "buffers",
-    ]
-    for section in sections:
+def rename_gltf_dict(data: dict, targets: list[str], report: list[str]) -> dict:
+    for section in SECTIONS:
         items = data.get(section)
         if not isinstance(items, list):
             continue
-        for idx, item in enumerate(items):
-            if not isinstance(item, dict) or "name" not in item:
+        for i, item in enumerate(items):
+            if not isinstance(item, dict):
                 continue
-            old_name = item.get("name")
-            if not isinstance(old_name, str):
+            old = item.get("name")
+            if not isinstance(old, str) or not old.strip():
                 continue
-            new_name = resolve_clean_name(old_name, whitelist)
-            if new_name != old_name:
-                item["name"] = new_name
-                report.append(f"{section}[{idx}]: '{old_name}' -> '{new_name}'")
-
-    if clean_wrappers:
-        flatten_empty_nodes(data, report)
-
-    nodes = data.get("nodes")
-    if isinstance(nodes, list):
-        for node in nodes:
-            if isinstance(node, dict) and isinstance(node.get("children"), list):
-                seen = set()
-                node["children"] = [x for x in node["children"] if not (x in seen or seen.add(x))]
-
+            new = match_name(old, targets)
+            if new and new != old:
+                item["name"] = new
+                report.append(f"{section}[{i}]: '{old}' -> '{new}'")
     return data
 
 
-def process_gltf(
-    src: Path, dst: Path, whitelist: list[str], report: list[str], clean_wrappers: bool
-) -> None:
+def process_gltf(src: Path, dst: Path, targets: list[str], report: list[str]) -> None:
     data = json.loads(src.read_text(encoding="utf-8"))
-    data = clean_gltf_dict(data, whitelist, report, clean_wrappers)
+    data = rename_gltf_dict(data, targets, report)
     dst.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def process_glb(
-    src: Path, dst: Path, whitelist: list[str], report: list[str], clean_wrappers: bool
-) -> None:
+def process_glb(src: Path, dst: Path, targets: list[str], report: list[str]) -> None:
     raw = src.read_bytes()
     if len(raw) < 12:
-        raise ValueError(f"Neispravan GLB fajl: {src}")
+        raise ValueError("Neispravan GLB fajl.")
 
     magic, version, _ = struct.unpack_from("<III", raw, 0)
     if magic != GLB_MAGIC or version != 2:
-        raise ValueError(f"Nepodrzan GLB header u fajlu: {src}")
+        raise ValueError("Nepodrzana GLB verzija.")
 
     offset = 12
     json_data = None
@@ -187,199 +103,160 @@ def process_glb(
             bin_chunk = chunk_bytes
 
     if json_data is None:
-        raise ValueError(f"GLB nema JSON chunk: {src}")
+        raise ValueError("GLB nema JSON deo.")
 
-    json_data = clean_gltf_dict(json_data, whitelist, report, clean_wrappers)
-    new_json_bytes = json.dumps(json_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    pad_json = (-len(new_json_bytes)) % 4
-    new_json_bytes += b" " * pad_json
+    json_data = rename_gltf_dict(json_data, targets, report)
+    new_json = json.dumps(json_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    new_json += b" " * ((-len(new_json)) % 4)
 
     out_chunks = bytearray()
-    out_chunks += struct.pack("<II", len(new_json_bytes), CHUNK_JSON)
-    out_chunks += new_json_bytes
+    out_chunks += struct.pack("<II", len(new_json), CHUNK_JSON)
+    out_chunks += new_json
 
     if bin_chunk is not None:
-        pad_bin = (-len(bin_chunk)) % 4
-        padded_bin = bin_chunk + (b"\x00" * pad_bin)
+        padded_bin = bin_chunk + (b"\x00" * ((-len(bin_chunk)) % 4))
         out_chunks += struct.pack("<II", len(padded_bin), CHUNK_BIN)
         out_chunks += padded_bin
 
-    total_length = 12 + len(out_chunks)
-    header = struct.pack("<III", GLB_MAGIC, version, total_length)
+    header = struct.pack("<III", GLB_MAGIC, version, 12 + len(out_chunks))
     dst.write_bytes(header + out_chunks)
 
 
-class FairfieldRenamerApp(tk.Tk):
+class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Fairfield Renamer (Win11)")
-        self.geometry("680x560")
-        self.minsize(600, 480)
+        self.title("Fairfield Renamer")
+        self.geometry("660x520")
 
         self.in_var = tk.StringVar()
         self.out_var = tk.StringVar()
-        self.clean_wrappers_var = tk.BooleanVar(value=False)
 
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        frame = ttk.Frame(self)
-        frame.pack(fill="both", expand=True, padx=10, pady=10)
+        frame = ttk.Frame(self, padding=10)
+        frame.pack(fill="both", expand=True)
 
         ttk.Label(frame, text="Input folder (.glb / .gltf):").grid(row=0, column=0, sticky="w")
-        in_row = ttk.Frame(frame)
-        in_row.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        in_row.columnconfigure(0, weight=1)
-        ttk.Entry(in_row, textvariable=self.in_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(in_row, text="Browse...", command=self._pick_input).grid(row=0, column=1)
+        r1 = ttk.Frame(frame)
+        r1.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        r1.columnconfigure(0, weight=1)
+        ttk.Entry(r1, textvariable=self.in_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(r1, text="Browse...", command=self.pick_in).grid(row=0, column=1)
 
         ttk.Label(frame, text="Output folder:").grid(row=2, column=0, sticky="w")
-        out_row = ttk.Frame(frame)
-        out_row.grid(row=3, column=0, sticky="ew", pady=(0, 8))
-        out_row.columnconfigure(0, weight=1)
-        ttk.Entry(out_row, textvariable=self.out_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(out_row, text="Browse...", command=self._pick_output).grid(row=0, column=1)
+        r2 = ttk.Frame(frame)
+        r2.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        r2.columnconfigure(0, weight=1)
+        ttk.Entry(r2, textvariable=self.out_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(r2, text="Browse...", command=self.pick_out).grid(row=0, column=1)
 
-        list_header = ttk.Frame(frame)
-        list_header.grid(row=4, column=0, sticky="ew")
-        list_header.columnconfigure(0, weight=1)
-        ttk.Label(list_header, text="Spisak čistih imena (opciono, jedno po redu):").grid(row=0, column=0, sticky="w")
-        ttk.Button(list_header, text="Učitaj .txt...", command=self._load_list_file).grid(row=0, column=1)
+        hdr = ttk.Frame(frame)
+        hdr.grid(row=4, column=0, sticky="ew")
+        hdr.columnconfigure(0, weight=1)
+        ttk.Label(hdr, text="Spisak imena (jedno po redu):").grid(row=0, column=0, sticky="w")
+        ttk.Button(hdr, text="Ucitaj .txt...", command=self.load_txt).grid(row=0, column=1)
 
-        self.list_text = scrolledtext.ScrolledText(frame, height=9, wrap="word")
-        self.list_text.grid(row=5, column=0, sticky="nsew", pady=(4, 8))
+        self.names_box = scrolledtext.ScrolledText(frame, height=9, wrap="word")
+        self.names_box.grid(row=5, column=0, sticky="nsew", pady=(4, 8))
 
-        ttk.Checkbutton(
-            frame,
-            text="Očisti prazne Blender wrapper/Empty čvorove (poravnaj hijerarhiju)",
-            variable=self.clean_wrappers_var,
-        ).grid(row=6, column=0, sticky="w", pady=(0, 8))
+        act = ttk.Frame(frame)
+        act.grid(row=6, column=0, sticky="ew", pady=(0, 6))
+        act.columnconfigure(0, weight=1)
+        self.bar = ttk.Progressbar(act, mode="determinate")
+        self.bar.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        self.btn = ttk.Button(act, text="Rename", command=self.start)
+        self.btn.grid(row=0, column=1)
 
-        action_row = ttk.Frame(frame)
-        action_row.grid(row=7, column=0, sticky="ew", pady=(0, 6))
-        action_row.columnconfigure(0, weight=1)
-        self.progress = ttk.Progressbar(action_row, mode="determinate")
-        self.progress.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.run_btn = ttk.Button(action_row, text="Rename", command=self._start_rename)
-        self.run_btn.grid(row=0, column=1)
-
-        ttk.Label(frame, text="Log:").grid(row=8, column=0, sticky="w")
-        self.log_text = scrolledtext.ScrolledText(frame, height=9, state="disabled", wrap="word")
-        self.log_text.grid(row=9, column=0, sticky="nsew", pady=(4, 0))
+        ttk.Label(frame, text="Log:").grid(row=7, column=0, sticky="w")
+        self.log_box = scrolledtext.ScrolledText(frame, height=9, state="disabled", wrap="word")
+        self.log_box.grid(row=8, column=0, sticky="nsew", pady=(4, 0))
 
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(5, weight=1)
-        frame.rowconfigure(9, weight=1)
+        frame.rowconfigure(8, weight=1)
 
-    def _pick_input(self) -> None:
-        folder = filedialog.askdirectory(title="Izaberi Input folder")
-        if folder:
-            self.in_var.set(folder)
+    def pick_in(self) -> None:
+        p = filedialog.askdirectory()
+        if p:
+            self.in_var.set(p)
 
-    def _pick_output(self) -> None:
-        folder = filedialog.askdirectory(title="Izaberi Output folder")
-        if folder:
-            self.out_var.set(folder)
+    def pick_out(self) -> None:
+        p = filedialog.askdirectory()
+        if p:
+            self.out_var.set(p)
 
-    def _load_list_file(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Izaberi spisak (.txt)",
-            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
-        )
-        if path:
-            content = Path(path).read_text(encoding="utf-8", errors="ignore")
-            self.list_text.delete("1.0", "end")
-            self.list_text.insert("1.0", content)
+    def load_txt(self) -> None:
+        p = filedialog.askopenfilename(filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if p:
+            self.names_box.delete("1.0", "end")
+            self.names_box.insert("1.0", Path(p).read_text(encoding="utf-8", errors="ignore"))
 
-    def _log(self, msg: str) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", msg + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+    def log(self, msg: str) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", msg + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
 
-    def _start_rename(self) -> None:
-        in_str = self.in_var.get().strip()
-        out_str = self.out_var.get().strip()
-        if not in_str:
-            messagebox.showwarning("Greška", "Input folder ne može biti prazan.")
-            return
-        if not out_str:
-            messagebox.showwarning("Greška", "Output folder ne može biti prazan.")
-            return
-
-        whitelist = [
+    def start(self) -> None:
+        in_dir = Path(self.in_var.get().strip())
+        out_dir = Path(self.out_var.get().strip())
+        targets = [
             line.strip()
-            for line in self.list_text.get("1.0", "end").splitlines()
+            for line in self.names_box.get("1.0", "end").splitlines()
             if line.strip() and not line.strip().startswith("#")
         ]
-
-        in_dir = Path(in_str)
-        out_dir = Path(out_str)
         if not in_dir.exists():
-            messagebox.showerror("Greška", "Input folder ne postoji.")
+            messagebox.showerror("Greska", "Input folder ne postoji.")
+            return
+        if not out_dir.name:
+            messagebox.showerror("Greska", "Izaberi Output folder.")
+            return
+        if not targets:
+            messagebox.showerror("Greska", "Spisak imena je prazan.")
             return
 
-        self.run_btn.configure(state="disabled")
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
+        self.btn.configure(state="disabled")
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
 
-        thread = threading.Thread(
-            target=self._run_worker,
-            args=(in_dir, out_dir, whitelist, self.clean_wrappers_var.get()),
-            daemon=True,
-        )
-        thread.start()
+        threading.Thread(target=self.worker, args=(in_dir, out_dir, targets), daemon=True).start()
 
-    def _run_worker(
-        self, in_dir: Path, out_dir: Path, whitelist: list[str], clean_wrappers: bool
-    ) -> None:
-        files = sorted(list(in_dir.rglob("*.gltf")) + list(in_dir.rglob("*.glb")))
-        total = len(files)
-        self.after(0, lambda: self.progress.configure(maximum=max(total, 1), value=0))
-
-        if total == 0:
-            self.after(0, lambda: self._log("Nema pronađenih .glb/.gltf fajlova u Input folderu."))
-            self.after(0, lambda: self.run_btn.configure(state="normal"))
-            return
+    def worker(self, in_dir: Path, out_dir: Path, targets: list[str]) -> None:
+        files = sorted(list(in_dir.rglob("*.glb")) + list(in_dir.rglob("*.gltf")))
+        self.after(0, lambda: self.bar.configure(maximum=max(len(files), 1), value=0))
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        log_lines: list[str] = []
+        report_lines: list[str] = []
 
-        for i, src in enumerate(files, start=1):
+        for idx, src in enumerate(files, start=1):
             rel = src.relative_to(in_dir)
             dst = out_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-
-            file_report: list[str] = []
+            item_report: list[str] = []
             try:
                 if src.suffix.lower() == ".gltf":
-                    process_gltf(src, dst, whitelist, file_report, clean_wrappers)
-                elif src.suffix.lower() == ".glb":
-                    process_glb(src, dst, whitelist, file_report, clean_wrappers)
-                renamed_count = sum(1 for r in file_report if " -> " in r)
-                msg = f"[OK] {rel} ({renamed_count} izmena)"
-                log_lines.append(msg)
-                log_lines.extend(f"    {r}" for r in file_report)
-                self.after(0, lambda m=msg: self._log(m))
-            except Exception as exc:
-                msg = f"[ERR] {rel}: {exc}"
-                log_lines.append(msg)
-                self.after(0, lambda m=msg: self._log(m))
+                    process_gltf(src, dst, targets, item_report)
+                else:
+                    process_glb(src, dst, targets, item_report)
+                line = f"[OK] {rel} ({len(item_report)} izmena)"
+                report_lines.append(line)
+                report_lines.extend(f"  {r}" for r in item_report)
+                self.after(0, lambda m=line: self.log(m))
+            except Exception as e:
+                line = f"[ERR] {rel}: {e}"
+                report_lines.append(line)
+                self.after(0, lambda m=line: self.log(m))
+            self.after(0, lambda v=idx: self.bar.configure(value=v))
 
-            self.after(0, lambda val=i: self.progress.configure(value=val))
+        report_file = out_dir / "rename_report.txt"
+        report_file.write_text("\n".join(report_lines), encoding="utf-8")
 
-        report_path = out_dir / "rename_report.txt"
-        report_path.write_text("\n".join(log_lines), encoding="utf-8")
+        def done() -> None:
+            self.log(f"\nGotovo. Izvestaj: {report_file}")
+            self.btn.configure(state="normal")
+            messagebox.showinfo("Gotovo", f"Obradjeno fajlova: {len(files)}")
 
-        def finish() -> None:
-            self._log(f"\nGotovo. Izveštaj sačuvan u: {report_path}")
-            self.run_btn.configure(state="normal")
-            messagebox.showinfo("Done", f"Obrađeno fajlova: {total}")
-
-        self.after(0, finish)
+        self.after(0, done)
 
 
 if __name__ == "__main__":
-    app = FairfieldRenamerApp()
-    app.mainloop()
+    App().mainloop()
