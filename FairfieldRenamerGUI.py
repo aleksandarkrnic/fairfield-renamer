@@ -10,44 +10,56 @@ GLB_MAGIC = 0x46546C67  # "glTF"
 CHUNK_JSON = 0x4E4F534A  # "JSON"
 CHUNK_BIN = 0x004E4942   # "BIN\0"
 
+SUFFIX_RE = re.compile(r"(?:[._-]\d+)+$")
+
+
+def strip_numeric_suffixes(name: str) -> str:
+    """Skida ponovljene Blender/CAD sufikse (.001, .002, _001, -003...) sa kraja."""
+    cleaned = name.strip()
+    while True:
+        next_val = SUFFIX_RE.sub("", cleaned).strip(" ._-")
+        if next_val == cleaned or not next_val:
+            break
+        cleaned = next_val
+    return cleaned
+
 
 def normalize_token(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def match_whitelist_name(raw_name: str, whitelist: list[str]) -> str | None:
-    if not raw_name:
-        return None
+def resolve_clean_name(raw_name: str, whitelist: list[str]) -> str:
+    if not raw_name or not raw_name.strip():
+        return raw_name
 
-    # 1. Skini tipicne Blender/CAD numericke sufikse (.001, .002, _001, -002 itd.)
-    cleaned = re.sub(r"[.\-_]\d+$", "", raw_name.strip())
-    norm_cleaned = normalize_token(cleaned)
+    stripped = strip_numeric_suffixes(raw_name)
+    norm_stripped = normalize_token(stripped)
     norm_full = normalize_token(raw_name)
 
-    if not norm_cleaned and not norm_full:
-        return None
-
-    # 2. Prvo tacno poklapanje (bez .001/.002)
+    # 1. Tacno poklapanje sa spiskom (posle skidanja .001/.002)
     for target in whitelist:
-        norm_target = normalize_token(target)
-        if norm_target and (norm_cleaned == norm_target or norm_full == norm_target):
+        nt = normalize_token(target)
+        if nt and (norm_stripped == nt or norm_full == nt):
             return target
 
-    # 3. Najduza rec sa spiska koja se nalazi bilo gde u imenu
+    # 2. Najduza rec sa spiska koja se nalazi u nazivu
     best_match = None
     best_len = -1
     for target in whitelist:
-        norm_target = normalize_token(target)
-        if norm_target and (norm_target in norm_cleaned or norm_target in norm_full):
-            if len(norm_target) > best_len:
-                best_len = len(norm_target)
+        nt = normalize_token(target)
+        if nt and (nt in norm_stripped or nt in norm_full):
+            if len(nt) > best_len:
+                best_len = len(nt)
                 best_match = target
-    return best_match
+    if best_match is not None:
+        return best_match
+
+    # 3. Nema na spisku -> svejedno vrati cisto ime bez .001, .002 itd.
+    return stripped
 
 
-def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str]) -> None:
-    """Opcioni korak: uklanja prazne Blender wrapper/Empty cvorove koji nisu na spisku
-    i prebacuje njihovu djecu direktno kod roditelja (ili u scene.nodes)."""
+def flatten_empty_nodes(data: dict, report: list[str]) -> None:
+    """Opcioni korak: uklanja prazne wrapper/Empty cvorove i prebacuje djecu na roditelja."""
     nodes = data.get("nodes")
     scenes = data.get("scenes")
     if not isinstance(nodes, list):
@@ -56,9 +68,6 @@ def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str])
     def is_removable_wrapper(node: dict) -> bool:
         if not isinstance(node, dict):
             return False
-        name = node.get("name", "")
-        if name and normalize_token(name) in whitelist_norm:
-            return False
         has_payload = any(k in node for k in ("mesh", "camera", "skin", "extensions"))
         has_transform = any(k in node for k in ("matrix", "translation", "rotation", "scale"))
         has_children = isinstance(node.get("children"), list) and len(node["children"]) > 0
@@ -66,21 +75,21 @@ def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str])
 
     changed = True
     passes = 0
-    while changed and passes < 10:
+    while changed and passes < 15:
         changed = False
         passes += 1
 
-        for idx, node in enumerate(nodes):
+        for node in nodes:
             children = node.get("children")
             if not isinstance(children, list):
                 continue
             new_children = []
             for c_idx in children:
                 if 0 <= c_idx < len(nodes) and is_removable_wrapper(nodes[c_idx]):
-                    wrapper_name = nodes[c_idx].get("name", f"node_{c_idx}")
+                    w_name = nodes[c_idx].get("name", f"node_{c_idx}")
                     new_children.extend(nodes[c_idx].get("children", []))
                     nodes[c_idx]["children"] = []
-                    report.append(f"hierarchy: uklonjen prazan wrapper '{wrapper_name}'")
+                    report.append(f"hierarchy: uklonjen wrapper '{w_name}'")
                     changed = True
                 else:
                     new_children.append(c_idx)
@@ -95,10 +104,10 @@ def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str])
                 new_roots = []
                 for r_idx in s_nodes:
                     if 0 <= r_idx < len(nodes) and is_removable_wrapper(nodes[r_idx]):
-                        wrapper_name = nodes[r_idx].get("name", f"node_{r_idx}")
+                        w_name = nodes[r_idx].get("name", f"node_{r_idx}")
                         new_roots.extend(nodes[r_idx].get("children", []))
                         nodes[r_idx]["children"] = []
-                        report.append(f"hierarchy(root): uklonjen prazan wrapper '{wrapper_name}'")
+                        report.append(f"hierarchy(root): uklonjen wrapper '{w_name}'")
                         changed = True
                     else:
                         new_roots.append(r_idx)
@@ -109,27 +118,34 @@ def flatten_empty_nodes(data: dict, whitelist_norm: set[str], report: list[str])
 def clean_gltf_dict(
     data: dict, whitelist: list[str], report: list[str], clean_wrappers: bool = False
 ) -> dict:
-    sections = ["nodes", "meshes", "materials", "textures", "images", "animations", "skins"]
-    seen_names: list[str] = []
-
+    sections = [
+        "nodes",
+        "meshes",
+        "materials",
+        "textures",
+        "images",
+        "animations",
+        "skins",
+        "cameras",
+        "buffers",
+    ]
     for section in sections:
         items = data.get(section)
         if not isinstance(items, list):
             continue
         for idx, item in enumerate(items):
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or "name" not in item:
                 continue
             old_name = item.get("name")
-            if old_name:
-                seen_names.append(f"{section}:{old_name}")
-            matched = match_whitelist_name(old_name, whitelist)
-            if matched and old_name != matched:
-                item["name"] = matched
-                report.append(f"{section}[{idx}]: '{old_name}' -> '{matched}'")
+            if not isinstance(old_name, str):
+                continue
+            new_name = resolve_clean_name(old_name, whitelist)
+            if new_name != old_name:
+                item["name"] = new_name
+                report.append(f"{section}[{idx}]: '{old_name}' -> '{new_name}'")
 
     if clean_wrappers:
-        wl_norm = {normalize_token(x) for x in whitelist if normalize_token(x)}
-        flatten_empty_nodes(data, wl_norm, report)
+        flatten_empty_nodes(data, report)
 
     nodes = data.get("nodes")
     if isinstance(nodes, list):
@@ -137,9 +153,6 @@ def clean_gltf_dict(
             if isinstance(node, dict) and isinstance(node.get("children"), list):
                 seen = set()
                 node["children"] = [x for x in node["children"] if not (x in seen or seen.add(x))]
-
-    if not report and seen_names:
-        report.append("info: pronađena imena u fajlu -> " + ", ".join(sorted(set(seen_names))[:40]))
 
     return data
 
@@ -235,7 +248,7 @@ class FairfieldRenamerApp(tk.Tk):
         list_header = ttk.Frame(frame)
         list_header.grid(row=4, column=0, sticky="ew")
         list_header.columnconfigure(0, weight=1)
-        ttk.Label(list_header, text="Spisak čistih imena (jedno po redu):").grid(row=0, column=0, sticky="w")
+        ttk.Label(list_header, text="Spisak čistih imena (opciono, jedno po redu):").grid(row=0, column=0, sticky="w")
         ttk.Button(list_header, text="Učitaj .txt...", command=self._load_list_file).grid(row=0, column=1)
 
         self.list_text = scrolledtext.ScrolledText(frame, height=9, wrap="word")
@@ -304,9 +317,6 @@ class FairfieldRenamerApp(tk.Tk):
             for line in self.list_text.get("1.0", "end").splitlines()
             if line.strip() and not line.strip().startswith("#")
         ]
-        if not whitelist:
-            messagebox.showwarning("Greška", "Spisak imena ne može biti prazan.")
-            return
 
         in_dir = Path(in_str)
         out_dir = Path(out_str)
