@@ -14,7 +14,6 @@ SUFFIX_RE = re.compile(r"(?:[._-]\d+)+$")
 
 
 def strip_numeric_suffixes(name: str) -> str:
-    """Skida ponovljene Blender/CAD sufikse (.001, .002, _001, -003...) sa kraja."""
     cleaned = name.strip()
     while True:
         next_val = SUFFIX_RE.sub("", cleaned).strip(" ._-")
@@ -36,13 +35,11 @@ def resolve_clean_name(raw_name: str, whitelist: list[str]) -> str:
     norm_stripped = normalize_token(stripped)
     norm_full = normalize_token(raw_name)
 
-    # 1. Tacno poklapanje sa spiskom (posle skidanja .001/.002)
     for target in whitelist:
         nt = normalize_token(target)
         if nt and (norm_stripped == nt or norm_full == nt):
             return target
 
-    # 2. Najduza rec sa spiska koja se nalazi u nazivu
     best_match = None
     best_len = -1
     for target in whitelist:
@@ -54,12 +51,10 @@ def resolve_clean_name(raw_name: str, whitelist: list[str]) -> str:
     if best_match is not None:
         return best_match
 
-    # 3. Nema na spisku -> svejedno vrati cisto ime bez .001, .002 itd.
     return stripped
 
 
 def flatten_empty_nodes(data: dict, report: list[str]) -> None:
-    """Opcioni korak: uklanja prazne wrapper/Empty cvorove i prebacuje djecu na roditelja."""
     nodes = data.get("nodes")
     scenes = data.get("scenes")
     if not isinstance(nodes, list):
@@ -306,10 +301,10 @@ class FairfieldRenamerApp(tk.Tk):
         in_str = self.in_var.get().strip()
         out_str = self.out_var.get().strip()
         if not in_str:
-            messagebox.showwarning("Greška", "Input folder cannot be empty.")
+            messagebox.showwarning("Greška", "Input folder ne može biti prazan.")
             return
         if not out_str:
-            messagebox.showwarning("Greška", "Output folder cannot be empty.")
+            messagebox.showwarning("Greška", "Output folder ne može biti prazan.")
             return
 
         whitelist = [
@@ -363,7 +358,7 @@ class FairfieldRenamerApp(tk.Tk):
                 elif src.suffix.lower() == ".glb":
                     process_glb(src, dst, whitelist, file_report, clean_wrappers)
                 renamed_count = sum(1 for r in file_report if " -> " in r)
-                msg = f"[OK] {rel} ({renamed_count} izmjena)"
+                msg = f"[OK] {rel} ({renamed_count} izmena)"
                 log_lines.append(msg)
                 log_lines.extend(f"    {r}" for r in file_report)
                 self.after(0, lambda m=msg: self._log(m))
@@ -378,7 +373,7 @@ class FairfieldRenamerApp(tk.Tk):
         report_path.write_text("\n".join(log_lines), encoding="utf-8")
 
         def finish() -> None:
-            self._log(f"\nGotovo. Izvještaj sačuvan u: {report_path}")
+            self._log(f"\nGotovo. Izveštaj sačuvan u: {report_path}")
             self.run_btn.configure(state="normal")
             messagebox.showinfo("Done", f"Obrađeno fajlova: {total}")
 
